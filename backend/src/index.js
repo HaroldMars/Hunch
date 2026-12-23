@@ -31,6 +31,7 @@ import searchRoutes from './routes/search.js';
 import { registerCalls } from './calls.js';
 import { memberIds as chatMemberIds, postMessage as chatPost } from './routes/chats.js';
 import { publicUser } from './util.js';
+import { mailMethod } from './mailer.js';
 
 const app = express();
 app.disable('x-powered-by');
@@ -120,5 +121,6 @@ io.on('connection', (socket) => {
 
 server.listen(PORT, () => {
   console.log(`[hunch] API + realtime running on http://localhost:${PORT}`);
+  console.log(`[hunch] Outgoing email: ${mailMethod()}`); // gmail-api | brevo-api | smtp | none
   startScheduler();
 });
