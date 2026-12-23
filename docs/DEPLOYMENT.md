@@ -72,7 +72,7 @@ Never commit `.env` files, API keys, database URLs, JWT secrets, Cloudinary secr
 - [ ] `JWT_SECRET` set to a long random value on the API host
 - [ ] `CLIENT_URL`, `ADMIN_URL`, `API_URL` set; DNS for app / admin / api pointing at the right hosts; HTTPS on
 - [ ] Cloudinary variables set on the API host
-- [ ] `EMAIL_*` SMTP variables set (Gmail App Password)
+- [ ] `EMAIL_*` SMTP variables set (Gmail App Password); on Railway (no SMTP below Pro) also set `BREVO_API_KEY` and verify `EMAIL_FROM` in Brevo
 - [ ] `INITIAL_ADMIN_*` set (or read the one-time password from the first server log), then change it
 - [ ] Persistent disk mounted for the database, with backups
 - [ ] Branch protection on `main` (pull request + CI required)

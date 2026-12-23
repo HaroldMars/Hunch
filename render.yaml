@@ -47,3 +47,5 @@ services:
         sync: false
       - key: EMAIL_FROM
         sync: false
+      - key: BREVO_API_KEY
+        sync: false

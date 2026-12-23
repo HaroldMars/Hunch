@@ -3,6 +3,7 @@
 // keeps working (in-app mail still delivers between Hunch accounts).
 import nodemailer from 'nodemailer';
 import path from 'node:path';
+import fs from 'node:fs/promises';
 import { UPLOAD_DIR } from './db.js';
 import { CLIENT_URL, ADMIN_URL, REAL_SERVICES } from './config.js';
 import { isStaffRole } from '../../shared/constants.js';
@@ -11,10 +12,13 @@ const cfg = {
   host: process.env.EMAIL_HOST || '',
   port: Number(process.env.EMAIL_PORT) || 587,
   user: process.env.EMAIL_USER || '',
-  pass: process.env.EMAIL_PASS || '',
+  pass: (process.env.EMAIL_PASS || '').replace(/\s+/g, ''), // Gmail App Passwords work with or without the spaces
   from: process.env.EMAIL_FROM || process.env.EMAIL_USER || '',
 };
-export const mailEnabled = () => REAL_SERVICES && !!(cfg.host && cfg.user && cfg.pass);
+// Brevo's HTTPS email API. Use it on hosts that block outgoing SMTP (e.g. Railway below the Pro plan).
+// When BREVO_API_KEY is set it is used instead of SMTP; EMAIL_FROM must be a sender verified in Brevo.
+const brevoKey = process.env.BREVO_API_KEY || '';
+export const mailEnabled = () => REAL_SERVICES && (!!(brevoKey && cfg.from) || !!(cfg.host && cfg.user && cfg.pass));
 let transport = null;
 const tx = () => (transport ||= nodemailer.createTransport({
   host: cfg.host, port: cfg.port, secure: cfg.port === 465, requireTLS: cfg.port === 587,
@@ -43,12 +47,29 @@ export async function sendMail({ to, subject, text, html, attachments = [] }) {
   }
   if (!list.length) return false;
   try {
-    await tx().sendMail({ from: `Hunch <${cfg.from}>`, to: list.join(', '), subject, text, html, attachments });
+    if (brevoKey) await sendBrevo({ list, subject, text, html, attachments });
+    else await tx().sendMail({ from: `Hunch <${cfg.from}>`, to: list.join(', '), subject, text, html, attachments });
     return true;
   } catch (e) {
     console.warn('[hunch] email not sent:', e.message);
     return false;
   }
+}
+
+async function sendBrevo({ list, subject, text, html, attachments }) {
+  const attachment = await Promise.all(attachments.map(async (a) => (/^https?:\/\//.test(a.path)
+    ? { name: a.filename, url: a.path }
+    : { name: a.filename, content: (await fs.readFile(a.path)).toString('base64') })));
+  const r = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: { 'api-key': brevoKey, 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      sender: { name: 'Hunch', email: cfg.from }, to: list.map((email) => ({ email })),
+      subject, textContent: text, htmlContent: html || undefined, attachment: attachment.length ? attachment : undefined,
+    }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!r.ok) throw new Error(`Brevo ${r.status}: ${(await r.text()).slice(0, 300)}`);
 }
 
 // Attachments stored by the email center: Cloudinary URLs are fetched by the mailer; local ones read from disk.
@@ -70,6 +91,16 @@ export const sendWelcome = (to, name, login, tempPassword, role) => {
     html: layout('Welcome to Hunch', [`Hi ${name},`, 'An account was created for you.', `Username or email: ${login}`, `Temporary password: ${tempPassword}`, 'You’ll verify your email and choose a new password the first time you sign in.'], { url, label: 'Sign in to Hunch' }),
   });
 };
+export const sendResetCode = (to, name, code) => sendMail({
+  to, subject: `Your Hunch password reset code: ${code}`,
+  text: `Hi ${name},\n\nUse this code to reset your Hunch password: ${code}\nIt expires in 10 minutes.\n\nIf you didn't ask to reset your password, you can ignore this email. Your password stays the same.`,
+  html: layout('Reset your password', [`Hi ${name},`, 'Use this code to reset your Hunch password:', code, 'It expires in 10 minutes. If you didn’t ask for this, ignore this email and your password stays the same.']),
+});
+export const sendAccountLocked = (to, name, minutes) => sendMail({
+  to, subject: 'Your Hunch account was locked for 30 minutes',
+  text: `Hi ${name},\n\nSomeone entered the wrong password for your Hunch account 4 times, so sign-in is locked for ${minutes} minutes.\nIf this was you, wait and try again, or use "Forgot Password?" to set a new one.\nIf it wasn't you, reset your password as soon as the lock ends.`,
+  html: layout('Sign-in locked for 30 minutes', [`Hi ${name},`, `Someone entered the wrong password for your account 4 times, so sign-in is locked for ${minutes} minutes.`, 'If this was you, wait and try again, or use “Forgot Password?” to set a new one. If it wasn’t you, reset your password when the lock ends.']),
+});
 export const sendPasswordReset = (to, name, tempPassword, role) => {
   const url = isStaffRole(role) ? ADMIN_URL : CLIENT_URL;
   return sendMail({

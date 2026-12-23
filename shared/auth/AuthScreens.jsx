@@ -207,6 +207,11 @@ export function LoginScreen({ api, appKind, otherAppUrl, onSession, settings: se
   const [otp, setOtp] = useState(null);
   const [code, setCode] = useState('');
   const [resendLeft, setResendLeft] = useCountdown(otp?.resendIn);
+  // Forgot password step 2: { identifier, devCode, resendIn } once a code has been emailed.
+  const [reset, setReset] = useState(null);
+  const [newPass, setNewPass] = useState('');
+  const [confirmPass, setConfirmPass] = useState('');
+  const [resetLeft, setResetLeft] = useCountdown(reset?.resendIn);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
@@ -281,7 +286,8 @@ export function LoginScreen({ api, appKind, otherAppUrl, onSession, settings: se
     try {
       if (mode === 'forgot') {
         const r = await api('/auth/forgot', { method: 'POST', body: { identifier: email.trim() } });
-        setAlert({ type: 'success', text: r.message });
+        setCode(''); setNewPass(''); setConfirmPass('');
+        setReset({ identifier: email.trim(), devCode: r.devCode, resendIn: r.resendIn });
       } else if (mode === 'signup') {
         // Nothing is created yet: we email a code first.
         const r = await api('/auth/signup/start', { method: 'POST', body: { full_name: fullName.trim(), email: email.trim(), password } });
@@ -320,6 +326,55 @@ export function LoginScreen({ api, appKind, otherAppUrl, onSession, settings: se
       setAlert({ type: 'success', text: 'A new code is on its way.' });
     } catch (e) { setAlert({ type: 'error', text: e.message }); }
   };
+
+  // Forgot password step 2: the emailed code and a new password.
+  const resetValid = code.length === 6 && newPass.length >= 8 && /[A-Za-z]/.test(newPass) && /\d/.test(newPass) && newPass === confirmPass;
+  const doReset = async (ev) => {
+    ev?.preventDefault();
+    if (!resetValid || busy) { doShake(); return; }
+    setBusy(true); setAlert(null);
+    try {
+      const r = await api('/auth/forgot/reset', { method: 'POST', body: { identifier: reset.identifier, code, password: newPass } });
+      setReset(null); setCode(''); setPassword(''); setNewPass(''); setConfirmPass('');
+      setMode('login'); onModeChange?.('login');
+      setAlert({ type: 'success', text: r.message });
+    } catch (e) { setAlert({ type: 'error', text: e.message }); doShake(); } finally { setBusy(false); }
+  };
+  const resendReset = async () => {
+    setAlert(null);
+    try {
+      const r = await api('/auth/forgot', { method: 'POST', body: { identifier: reset.identifier } });
+      setReset((x) => ({ ...x, devCode: r.devCode, resendIn: r.resendIn + Math.random() / 1000 }));
+      setResetLeft(r.resendIn); setCode('');
+      setAlert({ type: 'success', text: 'A new code is on its way.' });
+    } catch (e) { setAlert({ type: 'error', text: e.message }); }
+  };
+  if (reset) {
+    const mismatch = confirmPass && newPass !== confirmPass;
+    return (
+      <AuthShell>
+        <form className={`hx-card ${shake ? 'shake' : ''}`} onSubmit={doReset} noValidate>
+          <div className="hx-card-top">
+            <button type="button" className="hx-back" onClick={() => { setReset(null); setAlert(null); }} aria-label="Back"><Icon name="back" size={20} /></button>
+            <Brand small /><span />
+          </div>
+          <div className="hx-otp-icon"><Icon name="mail" size={26} /></div>
+          <h2>Check your email</h2>
+          <p className="sub">If an account uses <b className="hx-strong">{reset.identifier}</b>, we sent it a 6-digit code. Enter it and choose a new password.</p>
+          {alert && <div className={`hx-alert ${alert.type}`} role="alert"><Icon name={alert.type === 'error' ? 'close' : 'check'} size={17} /> {alert.text}</div>}
+          <OtpInput value={code} onChange={setCode} disabled={busy} invalid={alert?.type === 'error'} />
+          {reset.devCode && <div className="hx-alert info"><Icon name="key" size={17} /> Testing mode (no email server): your code is <b style={{ letterSpacing: '.15em' }}>{reset.devCode}</b></div>}
+          <Field label="New Password" icon="lock" value={newPass} toggle onChange={setNewPass} autoComplete="new-password" />
+          <Field label="Confirm New Password" icon="lock" value={confirmPass} toggle onChange={setConfirmPass} autoComplete="new-password" error={mismatch ? 'Passwords don’t match.' : null} />
+          <div className="hx-hint ok" style={{ marginTop: -4, marginBottom: 10 }}>8+ characters with letters and numbers.</div>
+          <button className="hx-btn" disabled={busy || !resetValid}>{busy ? <><span className="hx-spin" /> Saving...</> : 'Reset password'}</button>
+          <p className="hx-foot">
+            Didn’t get it? Check spam, or {resetLeft > 0 ? <span className="hx-wait">resend in {resetLeft}s</span> : <button type="button" className="hx-link" onClick={resendReset}>Resend code</button>}
+          </p>
+        </form>
+      </AuthShell>
+    );
+  }
 
   // Sign-up step 2: enter the code we emailed. The account is created when it matches.
   if (otp) {
@@ -380,7 +435,7 @@ export function LoginScreen({ api, appKind, otherAppUrl, onSession, settings: se
   }
 
   const title = mode === 'login' ? 'Welcome Back' : mode === 'signup' ? 'Create Account' : 'Reset password';
-  const sub = mode === 'login' ? (allowSignup ? 'Sign in with your email' : 'Sign in to the Admin Dashboard') : mode === 'signup' ? 'Join Hunch to share moments and moods with friends.' : 'Enter your account email. An administrator will be notified to issue you a temporary password.';
+  const sub = mode === 'login' ? (allowSignup ? 'Sign in with your email' : 'Sign in to the Admin Dashboard') : mode === 'signup' ? 'Join Hunch to share moments and moods with friends.' : 'Enter your account email and we’ll send you a 6-digit code to reset your password.';
   return (
     <AuthShell>
       <form className={`hx-card ${shake ? 'shake' : ''}`} onSubmit={submit} noValidate>
@@ -418,7 +473,7 @@ export function LoginScreen({ api, appKind, otherAppUrl, onSession, settings: se
         )}
         {mode === 'signup' && <div className="hx-hint ok" style={{ marginTop: -4, marginBottom: 10 }}>8+ characters with letters and numbers. We’ll email you a code to confirm it’s you.</div>}
         <button className="hx-btn" disabled={busy}>
-          {busy ? <><span className="hx-spin" /> {mode === 'login' ? 'Signing In...' : mode === 'signup' ? 'Sending your code...' : 'Sending...'}</> : mode === 'login' ? 'Sign In' : mode === 'signup' ? 'Continue' : 'Send reset request'}
+          {busy ? <><span className="hx-spin" /> {mode === 'login' ? 'Signing In...' : mode === 'signup' ? 'Sending your code...' : 'Sending...'}</> : mode === 'login' ? 'Sign In' : mode === 'signup' ? 'Continue' : 'Send code'}
         </button>
         {footer}
       </form>

@@ -7,27 +7,13 @@ import { auth, signToken, modulesFor, creatableRoles, isStaff } from '../auth.js
 import { h, fail, nowIso, validatePassword, selfUser, imageUpload, fileUrl, deleteStoredFiles, localDay, addDays } from '../util.js';
 import { MOODS, INTERESTS } from '../../../shared/constants.js';
 import { notifyStaff } from '../notify.js';
-import { sendVerificationCode } from '../mailer.js';
+import { sendVerificationCode, sendResetCode, sendAccountLocked, mailEnabled } from '../mailer.js';
 
 const r = Router();
 // App version: APP_VERSION env, else the project's package.json, else the backend's (the Docker image only has backend/).
 const readVersion = (rel) => { try { return JSON.parse(fs.readFileSync(new URL(rel, import.meta.url), 'utf8')).version; } catch { return null; } };
 const APP_VERSION = process.env.APP_VERSION || readVersion('../../../package.json') || readVersion('../../package.json') || '0.0.0';
 
-const attempts = new Map(); // simple brute-force guard: key -> {n, until}
-function guard(key) {
-  const a = attempts.get(key);
-  if (a && a.until > Date.now()) fail(429, 'Too many attempts. Try again in a few minutes.');
-}
-function recordFail(key) {
-  const a = attempts.get(key) || { n: 0, until: 0 };
-  a.n += 1;
-  if (a.n >= 8) {
-    a.until = Date.now() + 5 * 60e3;
-    a.n = 0;
-  }
-  attempts.set(key, a);
-}
 
 export const nextStep = (user) =>
   !user.verified ? 'verify' : user.must_change_password ? 'change-password' : !user.profile_completed ? 'complete-profile' : null;
@@ -56,18 +42,45 @@ function completeLogin(res, user, app, remember) {
   res.json({ token: signToken(user, app, remember), ...sessionPayload(user, app) });
 }
 
+// ---------- sign-in lockout ----------
+// 4 wrong passwords lock sign-in for 30 minutes. Accounts that exist are locked in the database (survives
+// restarts); unknown emails get the same responses from memory, so the replies never reveal who has an account.
+export const MAX_LOGIN_ATTEMPTS = 4;
+export const LOCK_MINUTES = 30;
+const unknownTries = new Map(); // identifier -> { n, until }
+const minutesLeft = (until) => Math.max(1, Math.ceil((Date.parse(until) - Date.now()) / 60000));
+const lockedMsg = (m) => `Too many wrong passwords. Your account is locked. Try again in ${m} minute${m === 1 ? '' : 's'}, or reset your password with “Forgot Password?”.`;
+const wrongMsg = (left) => `Incorrect email or password. ${left} attempt${left === 1 ? '' : 's'} left before your account is locked for ${LOCK_MINUTES} minutes.`;
+
 r.post('/login', h((req, res) => {
   const { identifier = '', password = '', app = 'auto', remember = false } = req.body || {};
   const id = String(identifier).trim();
   if (!id || !password) fail(400, 'Enter your email and password.');
-  const key = `login:${id.toLowerCase()}`;
-  guard(key);
   const user = get('SELECT * FROM users WHERE email = ? OR username = ?', id, id);
-  if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-    recordFail(key);
-    fail(401, 'Incorrect email or password.');
+  if (!user) {
+    const k = id.toLowerCase();
+    const t = unknownTries.get(k) || { n: 0, until: 0 };
+    if (t.until > Date.now()) fail(423, lockedMsg(minutesLeft(new Date(t.until).toISOString())));
+    t.n = t.until && t.until <= Date.now() ? 1 : t.n + 1;
+    t.until = 0;
+    if (t.n >= MAX_LOGIN_ATTEMPTS) { t.until = Date.now() + LOCK_MINUTES * 60e3; t.n = 0; unknownTries.set(k, t); fail(423, lockedMsg(LOCK_MINUTES)); }
+    unknownTries.set(k, t);
+    if (unknownTries.size > 5000) unknownTries.clear();
+    fail(401, wrongMsg(MAX_LOGIN_ATTEMPTS - t.n));
   }
-  attempts.delete(key);
+  if (user.locked_until && Date.parse(user.locked_until) > Date.now()) fail(423, lockedMsg(minutesLeft(user.locked_until)));
+  if (!bcrypt.compareSync(password, user.password_hash)) {
+    // A lock that has run out starts a fresh count.
+    const n = (user.locked_until ? 0 : user.failed_logins) + 1;
+    if (n >= MAX_LOGIN_ATTEMPTS) {
+      run('UPDATE users SET failed_logins = 0, locked_until = ? WHERE id = ?', new Date(Date.now() + LOCK_MINUTES * 60e3).toISOString(), user.id);
+      sendAccountLocked(user.email, user.full_name.split(' ')[0], LOCK_MINUTES).catch(() => {});
+      fail(423, lockedMsg(LOCK_MINUTES));
+    }
+    run('UPDATE users SET failed_logins = ?, locked_until = NULL WHERE id = ?', n, user.id);
+    fail(401, wrongMsg(MAX_LOGIN_ATTEMPTS - n));
+  }
+  run('UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?', user.id);
   completeLogin(res, user, resolveApp(app, user), !!remember);
 }));
 
@@ -128,7 +141,11 @@ async function sendSignupCode(p, code) {
   const emailed = await sendVerificationCode(p.email, p.full_name.split(' ')[0], code).catch(() => false);
   if (process.env.NODE_ENV !== 'production') console.log(`[hunch] Sign-up code for ${p.email}: ${code}${emailed ? ' (also emailed)' : ''}`);
   // In production the code can only reach people by email.
-  if (!emailed && process.env.NODE_ENV === 'production') fail(503, 'We couldn’t send your code because email isn’t set up on this server yet. Please try again later.');
+  if (!emailed && process.env.NODE_ENV === 'production') {
+    fail(503, mailEnabled()
+      ? 'We couldn’t send your code right now. Please check your email address and try again in a minute.'
+      : 'We couldn’t send your code because email isn’t set up on this server yet. Please try again later.');
+  }
   return emailed;
 }
 
@@ -252,6 +269,14 @@ r.post('/verify/send', auth({ ready: false }), h(async (req, res) => {
   run('UPDATE users SET verify_code = ?, verify_expires = ?, verify_attempts = 0, verify_sent_at = ? WHERE id = ?', code, new Date(Date.now() + 15 * 60e3).toISOString(), nowIso(), req.user.id);
   const emailed = await sendVerificationCode(req.user.email, req.user.full_name.split(' ')[0], code);
   if (process.env.NODE_ENV !== 'production') console.log(`[hunch] Verification code for ${req.user.email}: ${code}${emailed ? ' (also emailed)' : ''}`);
+  // In production the code can only arrive by email: say so instead of leaving people waiting,
+  // and clear the send time so "Resend code" works immediately.
+  if (!emailed && process.env.NODE_ENV === 'production') {
+    run('UPDATE users SET verify_sent_at = NULL WHERE id = ?', req.user.id);
+    fail(503, mailEnabled()
+      ? 'We couldn’t send your code right now. Please try again in a minute.'
+      : 'We couldn’t send your code because email isn’t set up on this server yet. Please contact your administrator.');
+  }
   res.json({ sentTo: req.user.email, emailed, resendIn: RESEND_SECONDS, devCode: process.env.NODE_ENV === 'production' ? undefined : code });
 }));
 
@@ -269,20 +294,66 @@ r.post('/verify', auth({ ready: false }), h((req, res) => {
   res.json(sessionPayload(get('SELECT * FROM users WHERE id = ?', u.id), req.app_kind));
 }));
 
-// Forgot password: files a reset request that staff resolve from User Management.
-r.post('/forgot', h((req, res) => {
+// ---------- forgot password: emailed 6-digit code ----------
+// Step 1 emails a code to the account's address. The reply is the same whether or not the account
+// exists, so it can't be used to find out who has an account.
+const RESET_MAX_TRIES = 5;
+const realAddress = (mail) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail || '') && !/@hunch\.local$/i.test(mail) && !/@example\.(com|org)$/i.test(mail);
+const findAccount = (id) => get('SELECT * FROM users WHERE email = ? OR username = ?', id, id);
+
+r.post('/forgot', h(async (req, res) => {
   const id = String(req.body?.identifier || '').trim();
-  if (!id) fail(400, 'Enter your email or username.');
-  const user = get('SELECT id, full_name, email FROM users WHERE email = ? OR username = ?', id, id);
-  if (user && !get("SELECT id FROM password_reset_requests WHERE user_id = ? AND status = 'pending'", user.id)) {
-    const rr = run('INSERT INTO password_reset_requests (user_id) VALUES (?)', user.id);
-    notifyStaff({
-      type: 'password_reset', actorId: user.id, entityType: 'password_reset', entityId: Number(rr.lastInsertRowid),
-      title: 'Password reset request', body: `${user.full_name} (${user.email}) requested a password reset.`,
-    });
+  if (!id) fail(400, 'Enter your email address.');
+  const generic = { ok: true, resendIn: RESEND_SECONDS, expiresInMinutes: CODE_MINUTES, message: 'If an account uses that email, we sent it a 6-digit code.' };
+  const user = findAccount(id);
+  if (!user || user.status !== 'active') return res.json(generic);
+  const prev = get('SELECT * FROM password_reset_codes WHERE user_id = ?', user.id);
+  const wait = prev ? RESEND_SECONDS - Math.floor((Date.now() - Date.parse(prev.last_sent_at)) / 1000) : 0;
+  if (wait > 0) fail(429, `Please wait ${wait}s before asking for another code.`);
+  // Demo / placeholder addresses can't receive mail: fall back to asking an administrator.
+  if (!realAddress(user.email) && process.env.NODE_ENV === 'production') {
+    if (!get("SELECT id FROM password_reset_requests WHERE user_id = ? AND status = 'pending'", user.id)) {
+      const rr = run('INSERT INTO password_reset_requests (user_id) VALUES (?)', user.id);
+      notifyStaff({ type: 'password_reset', actorId: user.id, entityType: 'password_reset', entityId: Number(rr.lastInsertRowid), title: 'Password reset request', body: `${user.full_name} (${user.email}) requested a password reset.` });
+    }
+    return res.json(generic);
   }
-  // Same response whether or not the account exists.
-  res.json({ ok: true, message: 'If that account exists, an administrator has been notified to reset your password.' });
+  const code = String(crypto.randomInt(100000, 1000000));
+  run(`INSERT INTO password_reset_codes (user_id, code_hash, expires_at, attempts, last_sent_at) VALUES (?, ?, ?, 0, ?)
+       ON CONFLICT(user_id) DO UPDATE SET code_hash = excluded.code_hash, expires_at = excluded.expires_at, attempts = 0, last_sent_at = excluded.last_sent_at`,
+  user.id, hashCode(user.email, code), new Date(Date.now() + CODE_MINUTES * 60e3).toISOString(), nowIso());
+  const emailed = await sendResetCode(user.email, user.full_name.split(' ')[0], code).catch(() => false);
+  if (process.env.NODE_ENV !== 'production') console.log(`[hunch] Password reset code for ${user.email}: ${code}${emailed ? ' (also emailed)' : ''}`);
+  if (!emailed && process.env.NODE_ENV === 'production') {
+    run('DELETE FROM password_reset_codes WHERE user_id = ?', user.id); // let them retry right away
+    fail(503, 'We couldn’t send your code right now. Please try again in a minute.');
+  }
+  res.json({ ...generic, devCode: devCode(code) });
+}));
+
+// Step 2: the code plus a new password. A correct code also unlocks the account and confirms the email.
+r.post('/forgot/reset', h((req, res) => {
+  const id = String(req.body?.identifier || '').trim();
+  const code = String(req.body?.code || '').replace(/\D/g, '');
+  const password = String(req.body?.password || '');
+  const bad = () => fail(400, 'That code isn’t right. Check the latest email from Hunch and try again.');
+  const user = id && findAccount(id);
+  const row = user && get('SELECT * FROM password_reset_codes WHERE user_id = ?', user.id);
+  if (!row) bad();
+  if (Date.parse(row.expires_at) < Date.now()) { run('DELETE FROM password_reset_codes WHERE user_id = ?', user.id); fail(400, 'That code has expired. Ask for a new one.'); }
+  if (row.attempts >= RESET_MAX_TRIES) { run('DELETE FROM password_reset_codes WHERE user_id = ?', user.id); fail(429, 'Too many wrong codes. Ask for a new one.'); }
+  if (code.length !== 6 || hashCode(user.email, code) !== row.code_hash) {
+    run('UPDATE password_reset_codes SET attempts = attempts + 1 WHERE user_id = ?', user.id);
+    bad();
+  }
+  const err = validatePassword(password);
+  if (err) fail(400, err);
+  tx(() => {
+    run('UPDATE users SET password_hash = ?, must_change_password = 0, verified = 1, failed_logins = 0, locked_until = NULL WHERE id = ?', bcrypt.hashSync(password, 10), user.id);
+    run('DELETE FROM password_reset_codes WHERE user_id = ?', user.id);
+    run("UPDATE password_reset_requests SET status = 'resolved' WHERE user_id = ? AND status = 'pending'", user.id);
+  });
+  res.json({ ok: true, message: 'Your password was changed. Sign in with your new password.' });
 }));
 
 r.post('/account-request', h((req, res) => {

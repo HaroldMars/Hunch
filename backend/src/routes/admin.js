@@ -374,7 +374,7 @@ r.post('/users/:id/reset-password', requireModule('users'), h((req, res) => {
   if (!target) fail(404, 'User not found.');
   if (!manageableRoles(req.user).includes(target.role)) fail(403, "You can't manage this account.");
   const temp = randomPassword();
-  run('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?', bcrypt.hashSync(temp, 10), target.id);
+  run('UPDATE users SET password_hash = ?, must_change_password = 1, failed_logins = 0, locked_until = NULL WHERE id = ?', bcrypt.hashSync(temp, 10), target.id);
   run("UPDATE password_reset_requests SET status = 'resolved', handled_by = ? WHERE user_id = ? AND status = 'pending'", req.user.id, target.id);
   sendPasswordReset(target.email, target.full_name.split(' ')[0], temp, target.role);
   res.json({ tempPassword: temp, emailed: mailEnabled() });

@@ -801,6 +801,17 @@ CREATE TABLE IF NOT EXISTS pending_signups (
 `);
 addColumn('users', 'verify_attempts', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('users', 'verify_sent_at', 'TEXT');
+// Sign-in lockout: 4 wrong passwords lock the account for 30 minutes.
+addColumn('users', 'failed_logins', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('users', 'locked_until', 'TEXT');
+// Forgot password: a 6-digit code emailed to the account's address (stored hashed).
+db.exec(`CREATE TABLE IF NOT EXISTS password_reset_codes (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_sent_at TEXT NOT NULL
+)`);
 
 // Railway: without a volume the database is wiped on every update (all accounts, posts and passwords reset).
 if (process.env.NODE_ENV === 'production' && process.env.RAILWAY_ENVIRONMENT && !process.env.RAILWAY_VOLUME_MOUNT_PATH) {
