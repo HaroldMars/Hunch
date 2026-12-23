@@ -72,8 +72,19 @@ Never commit `.env` files, API keys, database URLs, JWT secrets, Cloudinary secr
 - [ ] `JWT_SECRET` set to a long random value on the API host
 - [ ] `CLIENT_URL`, `ADMIN_URL`, `API_URL` set; DNS for app / admin / api pointing at the right hosts; HTTPS on
 - [ ] Cloudinary variables set on the API host
-- [ ] `EMAIL_*` SMTP variables set (Gmail App Password); on Railway (no SMTP below Pro) also set `BREVO_API_KEY` and verify `EMAIL_FROM` in Brevo
+- [ ] `EMAIL_*` SMTP variables set (Gmail App Password); on Railway below Pro (every SMTP port is blocked) set the free Gmail API variables `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN` (see "Free email on Railway"), or `BREVO_API_KEY`
 - [ ] `INITIAL_ADMIN_*` set (or read the one-time password from the first server log), then change it
 - [ ] Persistent disk mounted for the database, with backups
 - [ ] Branch protection on `main` (pull request + CI required)
 - [ ] Smoke test each role: Developer, Manager, TL, SME, Agent
+
+## Free email on Railway (Gmail API)
+Railway below the Pro plan blocks every outgoing SMTP port (25, 465, 587, 2525), so Gmail or Brevo SMTP time out there. The Gmail API sends from the same Gmail account over HTTPS, which Railway allows, and is free (about 500 emails a day). One-time setup, about 10 minutes:
+
+1. **Google Cloud Console** (console.cloud.google.com), any project: **APIs & Services > Library > Gmail API > Enable**.
+2. **OAuth consent screen**: User type *External*, app name *Hunch*, your email as support and developer contact. Add the scope `.../auth/gmail.send`. Then click **Publish app** so it is *In production*. In *Testing* mode Google expires the token after 7 days. Google shows an "unverified app" warning when you sign in; that's expected for your own account (Advanced > Go to Hunch).
+3. **Credentials > Create credentials > OAuth client ID**, type **Desktop app**, name *Hunch mail*. Copy the client ID and client secret.
+4. In the `backend` folder run `node scripts/gmail-token.mjs <client id> <client secret>`, open the link, sign in with the sending Gmail account (e.g. hunchofficial2026@gmail.com) and allow "Send email". The terminal prints the three variables.
+5. In Railway > Variables add `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`, keep `EMAIL_FROM` = that Gmail address, and redeploy. The deploy log shows `[hunch] Outgoing email: gmail-api`.
+
+If sign-up says the code couldn't be sent, the log line `[hunch] email not sent: ...` says why. A "Google sign-in for email failed" message means the token was revoked or expired: run step 4 again.
