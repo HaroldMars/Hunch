@@ -1,8 +1,10 @@
 // Outgoing email. Configured only through the environment; the first one set is used:
 //   1. Gmail API over HTTPS (free): GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN + EMAIL_FROM.
 //      Works on hosts that block SMTP (Railway below Pro). Get the token with backend/scripts/gmail-token.mjs.
-//   2. Brevo API over HTTPS (free plan, 300/day): BREVO_API_KEY + EMAIL_FROM.
-//   3. SMTP (e.g. Gmail App Password): EMAIL_HOST, EMAIL_PORT, EMAIL_USER, EMAIL_PASS, EMAIL_FROM.
+//   2. Google Apps Script relay over HTTPS (free, simplest Google setup, ~100/day on a free Gmail):
+//      GOOGLE_SCRIPT_URL + GOOGLE_SCRIPT_SECRET. Script and steps: docs/google-mail-relay.gs.
+//   3. Brevo API over HTTPS (free plan, 300/day): BREVO_API_KEY + EMAIL_FROM.
+//   4. SMTP (e.g. Gmail App Password): EMAIL_HOST, EMAIL_PORT, EMAIL_USER, EMAIL_PASS, EMAIL_FROM.
 // Without any of them, nothing is sent and the app keeps working (in-app mail still delivers between Hunch accounts).
 import nodemailer from 'nodemailer';
 import path from 'node:path';
@@ -24,9 +26,29 @@ const brevoKey = process.env.BREVO_API_KEY || '';
 // Gmail API: sends as the Google account that granted the refresh token (EMAIL_FROM should be that address).
 const gmail = { clientId: process.env.GMAIL_CLIENT_ID || '', clientSecret: process.env.GMAIL_CLIENT_SECRET || '', refreshToken: process.env.GMAIL_REFRESH_TOKEN || '' };
 const gmailOn = () => !!(gmail.clientId && gmail.clientSecret && gmail.refreshToken && cfg.from);
-export const mailEnabled = () => REAL_SERVICES && (gmailOn() || !!(brevoKey && cfg.from) || !!(cfg.host && cfg.user && cfg.pass));
+// Google Apps Script web app that sends with the owner's Gmail (GmailApp.sendEmail).
+const script = { url: process.env.GOOGLE_SCRIPT_URL || '', secret: process.env.GOOGLE_SCRIPT_SECRET || '' };
+const scriptOn = () => /^https:\/\/script\.google(usercontent)?\.com\//.test(script.url) && script.secret.length >= 16;
+export const mailEnabled = () => REAL_SERVICES && (gmailOn() || scriptOn() || !!(brevoKey && cfg.from) || !!(cfg.host && cfg.user && cfg.pass));
 /** Which delivery method is active, for logs and the admin test (never includes secrets). */
-export const mailMethod = () => (!mailEnabled() ? 'none' : gmailOn() ? 'gmail-api' : brevoKey ? 'brevo-api' : 'smtp');
+export const mailMethod = () => (!mailEnabled() ? 'none' : gmailOn() ? 'gmail-api' : scriptOn() ? 'google-script' : brevoKey ? 'brevo-api' : 'smtp');
+
+async function sendScript({ list, subject, text, html, attachments }) {
+  const files = await Promise.all(attachments.map(async (a) => ({
+    name: a.filename,
+    base64: /^https?:\/\//.test(a.path) ? Buffer.from(await (await fetch(a.path, { signal: AbortSignal.timeout(20000) })).arrayBuffer()).toString('base64') : (await fs.readFile(a.path)).toString('base64'),
+  })));
+  // Apps Script answers POSTs with a redirect to the result; fetch follows it.
+  const r = await fetch(script.url, {
+    method: 'POST', headers: { 'content-type': 'text/plain;charset=utf-8' }, redirect: 'follow',
+    body: JSON.stringify({ secret: script.secret, to: list, subject, text, html, fromName: 'Hunch', attachments: files }),
+    signal: AbortSignal.timeout(25000),
+  });
+  const body = await r.text();
+  let j = null; try { j = JSON.parse(body); } catch { /* an HTML page means the deployment isn't public */ }
+  if (!j) throw new Error(`Google Apps Script returned ${r.status} (not JSON). Redeploy it with "Who has access: Anyone" and use the /exec URL.`);
+  if (!j.ok) throw new Error(`Google Apps Script: ${j.error || 'failed'}`);
+}
 
 let gmailToken = { value: null, exp: 0 };
 async function gmailAccessToken() {
@@ -83,6 +105,7 @@ export async function sendMail({ to, subject, text, html, attachments = [] }) {
   if (!list.length) return false;
   try {
     if (gmailOn()) await sendGmail({ list, subject, text, html, attachments });
+    else if (scriptOn()) await sendScript({ list, subject, text, html, attachments });
     else if (brevoKey) await sendBrevo({ list, subject, text, html, attachments });
     else await tx().sendMail({ from: `Hunch <${cfg.from}>`, to: list.join(', '), subject, text, html, attachments });
     return true;

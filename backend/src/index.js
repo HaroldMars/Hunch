@@ -121,6 +121,6 @@ io.on('connection', (socket) => {
 
 server.listen(PORT, () => {
   console.log(`[hunch] API + realtime running on http://localhost:${PORT}`);
-  console.log(`[hunch] Outgoing email: ${mailMethod()}`); // gmail-api | brevo-api | smtp | none
+  console.log(`[hunch] Outgoing email: ${mailMethod()}`); // gmail-api | google-script | brevo-api | smtp | none
   startScheduler();
 });

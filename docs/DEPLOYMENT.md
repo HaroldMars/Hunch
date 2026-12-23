@@ -78,6 +78,9 @@ Never commit `.env` files, API keys, database URLs, JWT secrets, Cloudinary secr
 - [ ] Branch protection on `main` (pull request + CI required)
 - [ ] Smoke test each role: Developer, Manager, TL, SME, Agent
 
+## Free email on Railway: Google Apps Script relay (simplest)
+Railway below Pro blocks every SMTP port, so use one of the HTTPS options. The simplest is a free Google Apps Script that sends from your Gmail (about 100 emails a day on a free account): paste `docs/google-mail-relay.gs` into script.google.com, run `authorize`, deploy it as a Web app (Execute as: Me, Who has access: Anyone), then set `GOOGLE_SCRIPT_URL` (the /exec link) and `GOOGLE_SCRIPT_SECRET` in Railway. Full steps are at the top of the script. The deploy log shows `[hunch] Outgoing email: google-script`.
+
 ## Free email on Railway (Gmail API)
 Railway below the Pro plan blocks every outgoing SMTP port (25, 465, 587, 2525), so Gmail or Brevo SMTP time out there. The Gmail API sends from the same Gmail account over HTTPS, which Railway allows, and is free (about 500 emails a day). One-time setup, about 10 minutes:
 
