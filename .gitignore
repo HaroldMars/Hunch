@@ -44,3 +44,6 @@ marketing/_tools/.render.html
 .idea/
 .vscode/
 *.swp
+
+# Personal copy of the Google mail relay script (contains GOOGLE_SCRIPT_SECRET)
+*.local.gs
